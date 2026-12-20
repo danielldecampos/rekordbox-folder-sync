@@ -1,0 +1,11 @@
+# Configuración y datos personales: no se suben
+config.json
+estado.json
+estado.tmp
+sync.log
+copias_seguridad/
+
+# Python
+__pycache__/
+*.pyc
+.venv/

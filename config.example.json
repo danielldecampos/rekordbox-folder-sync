@@ -1,0 +1,10 @@
+{
+  "carpeta_raiz": "D:\\Musica\\Playlists",
+  "carpeta_rekordbox": "Genres",
+  "crear_playlists_desde_carpetas": false,
+  "excluir": [],
+  "rekordbox_exe": "C:\\Program Files\\Pioneer\\rekordbox 6.8.4\\rekordbox.exe",
+  "papelera": "_papelera",
+  "biblioteca": "_biblioteca",
+  "extensiones": [".mp3", ".wav", ".aiff", ".aif", ".flac", ".m4a", ".mp4"]
+}

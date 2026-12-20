@@ -1,0 +1,2 @@
+pyrekordbox>=0.5,<0.6
+mutagen>=1.47

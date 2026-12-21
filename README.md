@@ -53,10 +53,17 @@ rekordbox.**
 
 | Haces esto…                                   | …y pasa esto en el explorador                       |
 |-----------------------------------------------|-----------------------------------------------------|
-| Añades un track a la playlist Techno          | nada: funciona como siempre en rekordbox            |
-| Quitas un track de la playlist Techno         | si su archivo está en `Playlists\Techno`, va a `_papelera` |
+| Copias un track de otra playlist de Genres a Techno | aparece también en `Playlists\Techno` (un enlace al mismo archivo: no ocupa espacio extra) |
+| Añades a Techno un track que no está en ninguna carpeta de Genres | nada: funciona como siempre en rekordbox |
+| Quitas un track de la playlist Techno         | si su archivo está en `Playlists\Techno`, va a `_papelera`; si también está en otra carpeta, rekordbox pasa a usar esa |
 | Borras una playlist de Genres                 | su carpeta se vacía y va a `_papelera`              |
 | Creas una playlist dentro de Genres           | se crea su carpeta (vacía)                          |
+
+Al copiar un track a otra playlist se crea un *hard link*: el mismo archivo con dos
+nombres, uno en cada carpeta. Ocupa espacio una sola vez y rekordbox lo sigue viendo
+como un único track, con sus cues y su rejilla. Si después lo quitas de la playlist
+original (aunque sea en la misma sesión), el archivo queda en la carpeta nueva y
+rekordbox apunta a él. Los hard links solo funcionan dentro del mismo disco.
 
 Una subcarpeta dentro de otra (`Playlists\House\Deep`) corresponde a una carpeta de
 playlists en rekordbox.

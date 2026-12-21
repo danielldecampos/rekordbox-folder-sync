@@ -13,13 +13,20 @@ Regla: desde el explorador solo se AÑADE; los BORRADOS solo se hacen desde reko
   * archivo borrado de una carpeta      -> nada (el track sigue en la playlist)
   * carpeta borrada                     -> nada (la playlist se mantiene)
   * carpeta sin playlist con su nombre  -> se ignora (salvo crear_playlists_desde_carpetas)
-  * track añadido a una playlist        -> nada en el explorador
+  * track añadido a una playlist        -> si su archivo está en otra carpeta sincronizada,
+                                           se enlaza también en esta (hard link); si no, nada
   * track quitado de una playlist       -> su archivo sale de la carpeta (a _papelera)
   * playlist borrada                    -> su carpeta se vacía (a _papelera)
   * playlist nueva                      -> se crea su carpeta (vacía)
 
 Los archivos se identifican por su identificador NTFS (no por el nombre), así que
-renombrar o mover un archivo entre carpetas no lo reimporta.
+renombrar o mover un archivo entre carpetas no lo reimporta. Un hard link es el
+mismo archivo con otro nombre: no ocupa espacio extra y rekordbox lo ve como el
+mismo track.
+
+Primero se hacen todas las altas (incluidos los enlaces) y después todas las bajas.
+Así, copiar un track a otra playlist y quitarlo de la original en la misma sesión
+deja el archivo en la carpeta nueva y rekordbox apuntando a él.
 
 Nunca escribe en la base de datos con rekordbox abierto y hace copia de seguridad
 de master.db antes de cada sincronización.
@@ -29,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import functools
 import json
 import logging
 import os
@@ -160,6 +168,8 @@ class Sync:
         self.guardar_anlz = True
         self.pendientes: list = []
         self.reservados: set = set()
+        self.bajas: list = []  # retiradas que se hacen después de todas las altas
+        self.en_carpetas: dict = {}  # clave de archivo -> ruta en una carpeta sincronizada
 
         self.estado = {"nodos": {}}
         if estado_path.exists():
@@ -318,16 +328,40 @@ class Sync:
         self.reconciliar_estructura(rb, disco, previo, raiz_pl)
         self.reparar_rutas(disco)
 
+        pares = []
         for clave in sorted(set(rb) & set(disco)):
             pl = rb[clave]
             if pl.Attribute == PLAYLIST and disco[clave]["tipo"] == PLAYLIST:
-                self.sync_playlist(clave, pl, disco[clave]["archivos"], previo.get(clave, {}))
+                pares.append(clave)
+                for k, p in disco[clave]["archivos"].items():
+                    self.en_carpetas.setdefault(k, p)
             elif pl.Attribute == CARPETA and disco[clave]["tipo"] == CARPETA:
                 self.estado_nuevo["nodos"][clave] = {"tipo": "carpeta"}
             else:
                 log.warning(
                     f"'{clave}' es playlist en un lado y carpeta en el otro; no se sincroniza"
                 )
+
+        # Altas en todas las playlists; las bajas quedan en self.bajas
+        for clave in pares:
+            self.sync_playlist(clave, rb[clave], disco[clave]["archivos"], previo.get(clave, {}))
+        # Bajas, con el estado nuevo ya completo (así se encuentran los enlaces recién hechos)
+        for baja in self.bajas:
+            baja()
+
+    def enlazar(self, origen: Path, carpeta: Path) -> Path | None:
+        """Crea un hard link de `origen` dentro de `carpeta`. Devuelve la ruta creada."""
+        destino = nombre_libre(carpeta, origen.name, self.reservados)
+        self.reservados.add(norm(destino))
+        if self.dry:
+            return destino
+        try:
+            carpeta.mkdir(parents=True, exist_ok=True)
+            os.link(origen, destino)
+        except OSError as e:
+            log.warning(f"  no se pudo enlazar {origen.name} en '{carpeta.name}': {e}")
+            return None
+        return destino
 
     def reparar_rutas(self, disco: dict):
         """Si un track de rekordbox apunta a un archivo que ya no existe, pero ese mismo
@@ -406,13 +440,19 @@ class Sync:
     def borrar_carpeta(self, clave: str, nodo_disco: dict, nodo_previo: dict):
         self.accion(f"La playlist '{clave}' ya no existe en rekordbox: se vacía su carpeta")
         ruta = self.raiz / clave
+        # Se hace junto con las demás bajas, después de las altas: si un track de esta
+        # playlist se copió a otra, primero se enlaza allí y luego se quita de aquí.
+        # Sus archivos siguen sirviendo de origen para copiar a otras playlists
+        for k, p in (nodo_disco or {}).get("archivos", {}).items():
+            self.en_carpetas.setdefault(k, p)
         # Primero cada track con la lógica normal (protege los que rekordbox sigue usando)
         for cid, t in nodo_previo.get("tracks", {}).items():
             p = nodo_disco["archivos"].get(t["clave"]) if nodo_disco else None
             if p:
-                self.retirar_archivo(cid, p, clave)
+                self.bajas.append(functools.partial(self.retirar_archivo, cid, p, clave))
         # Lo que quede (otros archivos, subcarpetas) va entero a la papelera
-        self.pendientes.append(("carpeta", ruta, Path(clave).parent))
+        self.bajas.append(functools.partial(
+            self.pendientes.append, ("carpeta", ruta, Path(clave).parent)))
 
     def retirar_archivo(self, cid: str, p: Path, clave_nodo: str):
         """Quita un archivo de una carpeta sincronizada sin romper rekordbox."""
@@ -429,9 +469,11 @@ class Sync:
         clave_arch = file_key(p)
         for k, nodo in self.estado_nuevo["nodos"].items():
             t = nodo.get("tracks", {}).get(cid)
-            if t and k != clave_nodo:
+            if t and k != clave_nodo and not t.get("falta"):
                 otra = self.raiz / k / t["archivo"]
-                if otra.exists() and norm(otra) != norm(p):
+                # En simulación el enlace recién "creado" no existe: cuenta como reservado
+                existe = otra.exists() or (self.dry and norm(otra) in self.reservados)
+                if existe and norm(otra) != norm(p):
                     self.actualizar_ruta(c, otra)
                     destino = self.mover_a(p, self.papelera, clave_nodo)
                     log.info(f"  → {destino}")
@@ -603,24 +645,37 @@ class Sync:
                 nuevo[cid] = {**t, "falta": True}
 
         # 2) Cambios en la playlist
-        # Un track añadido en rekordbox no se copia a la carpeta; solo se registra si su
-        # archivo ya está en ella (p. ej. se importó desde esa misma carpeta).
+        # Un track añadido en rekordbox se registra si su archivo ya está en esta carpeta.
+        # Si está en otra carpeta sincronizada (se copió desde otra playlist), se enlaza
+        # aquí. Si está en cualquier otro sitio, no se hace nada en el explorador.
         for cid, s in canciones.items():
             if cid in nuevo:
                 continue
             c = self.contents.get(cid) or s.Content
             k = file_key(c.FolderPath) if c is not None and c.FolderPath else None
-            if k and k in archivos:
+            if not k:
+                continue
+            if k in archivos:
                 nuevo[cid] = {"clave": k, "archivo": archivos[k].name}
+            elif k in self.en_carpetas:
+                origen = self.en_carpetas[k]
+                self.accion(f"[{clave}] Copiar a la carpeta (añadido desde "
+                            f"'{origen.parent.relative_to(self.raiz).as_posix()}'): {origen.name}")
+                destino = self.enlazar(origen, self.raiz / clave)
+                if destino:
+                    nuevo[cid] = {"clave": k, "archivo": destino.name}
 
         # Track quitado de la playlist en rekordbox → su archivo sale de la carpeta
+        # (después de las altas de todas las playlists)
         for cid, t in previo.items():
             if cid in canciones or cid in tocados:
                 continue
             p = archivos.get(t["clave"])
             if p:
-                self.accion(f"[{clave}] Quitar de la carpeta (quitado de la playlist): {p.name}")
-                self.retirar_archivo(cid, p, clave)
+                def baja(cid=cid, p=p):
+                    self.accion(f"[{clave}] Quitar de la carpeta (quitado de la playlist): {p.name}")
+                    self.retirar_archivo(cid, p, clave)
+                self.bajas.append(baja)
 
         self.estado_nuevo["nodos"][clave] = {"tipo": "playlist", "tracks": nuevo}
 
